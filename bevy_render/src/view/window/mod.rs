@@ -25,6 +25,22 @@ use screenshot::ScreenshotPlugin;
 
 pub struct WindowRenderPlugin;
 
+/// Backends whose swap-chain calls must run on the window thread, including present and teardown.
+/// Insert this resource before plugin initialization when integrating a thread-affine window overlay.
+#[derive(Resource)]
+pub struct WindowThreadBackends(pub wgpu::Backends);
+
+impl WindowThreadBackends {
+    pub(crate) fn selected(app: &App) -> bool {
+        let Some(backends) = app.world().get_resource::<Self>() else {
+            return false;
+        };
+        app.world()
+            .get_resource::<crate::renderer::RenderAdapterInfo>()
+            .is_some_and(|adapter| backends.0.contains(adapter.backend.into()))
+    }
+}
+
 impl Plugin for WindowRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ScreenshotPlugin);
@@ -50,8 +66,34 @@ impl Plugin for WindowRenderPlugin {
         }
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(ExtractSchedule, extract_windows.before(extract_cameras));
+        }
+    }
+
+    fn finish(&self, app: &mut App) {
+        let window_thread = WindowThreadBackends::selected(app);
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        if window_thread {
+            // PipeSystem preserves its constituents' system sets and ordering dependencies.
+            fn on_window_thread(_: bevy_ecs::system::NonSendMarker) {}
             render_app
-                .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
+                .add_systems(
+                    Render,
+                    on_window_thread
+                        .pipe(create_surfaces)
+                        .run_if(need_surface_configuration)
+                        .before(prepare_windows),
+                )
+                .add_systems(
+                    Render,
+                    on_window_thread
+                        .pipe(prepare_windows)
+                        .in_set(RenderSystems::PrepareViews),
+                );
+        } else {
+            render_app
                 .add_systems(
                     Render,
                     create_surfaces
@@ -89,6 +131,10 @@ pub struct ExtractedWindow {
 }
 
 impl ExtractedWindow {
+    pub(crate) fn has_drawable_size(&self) -> bool {
+        self.physical_width != 0 && self.physical_height != 0
+    }
+
     fn set_swapchain_texture(&mut self, frame: wgpu::SurfaceTexture) {
         self.swap_chain_texture_view_format = Some(frame.texture.format().add_srgb_suffix());
         let texture_view_descriptor = TextureViewDescriptor {
@@ -131,11 +177,15 @@ fn extract_windows(
         }
 
         let (new_width, new_height) = (
-            window.resolution.physical_width().max(1),
-            window.resolution.physical_height().max(1),
+            window.resolution.physical_width(),
+            window.resolution.physical_height(),
         );
 
+        let drawable = new_width != 0 && new_height != 0;
         let Ok(mut extracted_window) = extracted_windows.get_mut(render_entity) else {
+            if !drawable {
+                continue;
+            }
             commands.entity(render_entity).insert((
                 ExtractedWindow {
                     physical_width: new_width,
@@ -167,7 +217,7 @@ fn extract_windows(
         extracted_window.size_changed = new_width != extracted_window.physical_width
             || new_height != extracted_window.physical_height;
         extracted_window.present_mode_changed =
-            window.present_mode != extracted_window.present_mode;
+            drawable && window.present_mode != extracted_window.present_mode;
 
         if extracted_window.size_changed {
             debug!(
@@ -179,6 +229,11 @@ fn extract_windows(
             );
             extracted_window.physical_width = new_width;
             extracted_window.physical_height = new_height;
+        }
+
+        if !drawable {
+            extracted_window.swap_chain_texture_view = None;
+            extracted_window.swap_chain_texture = None;
         }
 
         if extracted_window.present_mode_changed {
@@ -262,6 +317,9 @@ pub fn prepare_windows(
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
+        if !window.has_drawable_size() {
+            continue;
+        }
         // Skip acquiring a swap-chain texture for windows that no camera
         // targets. This avoids a wasted clear pass in
         // `handle_uncovered_swap_chains` that triggers a DMA-fence fd leak on
@@ -351,7 +409,9 @@ pub fn prepare_windows(
 
 pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
     for (window, has_surface_data) in &windows {
-        if !has_surface_data || window.size_changed || window.present_mode_changed {
+        if window.has_drawable_size()
+            && (!has_surface_data || window.size_changed || window.present_mode_changed)
+        {
             return true;
         }
     }
@@ -381,6 +441,9 @@ pub fn create_surfaces(
     render_device: Res<RenderDevice>,
 ) {
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
+        if !window.has_drawable_size() {
+            continue;
+        }
         let Some(data) = maybe_surface_data.as_mut() else {
             let surface_target = SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(handle.get_display_handle()),
@@ -450,7 +513,11 @@ pub fn create_surfaces(
             continue;
         };
 
-        if window.size_changed || window.present_mode_changed {
+        // Restoring to the previous configured size can reuse the swap chain.
+        if data.configuration.width != window.physical_width
+            || data.configuration.height != window.physical_height
+            || window.present_mode_changed
+        {
             // normally this is dropped on present but we double check here to be safe as failure to
             // drop it will cause validation errors in wgpu
             drop(window.swap_chain_texture.take());

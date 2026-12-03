@@ -154,6 +154,11 @@ impl Plugin for PipelinedRenderingPlugin {
 
     // Sets up the render thread and inserts resources into the main app used for controlling the render thread.
     fn cleanup(&self, app: &mut App) {
+        if crate::view::window::WindowThreadBackends::selected(app) {
+            // Leave RenderApp attached to the window loop. No render thread or channels are started.
+            app.remove_sub_app(RenderExtractApp);
+            return;
+        }
         // skip setting up when headless
         if app.get_sub_app(RenderExtractApp).is_none() {
             return;

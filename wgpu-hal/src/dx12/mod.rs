@@ -384,26 +384,6 @@ impl DxgiLib {
 
         result__.ok_or(crate::DeviceError::Unexpected)
     }
-
-    /// Will error with crate::DeviceError::Unexpected if DXGI 1.3 is not available.
-    pub fn create_factory_media(&self) -> Result<Dxgi::IDXGIFactoryMedia, crate::DeviceError> {
-        // Calls windows::Win32::Graphics::Dxgi::CreateDXGIFactory1 on dxgi.dll
-        type Fun = extern "system" fn(
-            riid: *const windows_core::GUID,
-            ppfactory: *mut *mut ffi::c_void,
-        ) -> windows_core::HRESULT;
-        let func: libloading::Symbol<Fun> =
-            unsafe { self.lib.get(c"CreateDXGIFactory1".to_bytes()) }?;
-
-        let mut result__ = None;
-
-        // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nn-dxgi1_3-idxgifactorymedia
-        (func)(&Dxgi::IDXGIFactoryMedia::IID, <*mut _>::cast(&mut result__))
-            .ok()
-            .into_device_result("create_factory_media")?;
-
-        result__.ok_or(crate::DeviceError::Unexpected)
-    }
 }
 
 /// Create a temporary "owned" copy inside a [`mem::ManuallyDrop`] without increasing the refcount or
@@ -524,7 +504,6 @@ const ZERO_BUFFER_SIZE: wgt::BufferAddress = 256 << 10;
 
 pub struct Instance {
     factory: DxgiFactory,
-    factory_media: Option<Dxgi::IDXGIFactoryMedia>,
     // `device_factory` must be dropped before `library` because the COM
     // object's Release call goes through the d3d12.dll vtable.  If
     // `library` (which unloads d3d12.dll) is dropped first the Release
@@ -553,7 +532,6 @@ impl Instance {
             .expect("COM pointer should not be NULL");
         Surface {
             factory: self.factory.clone(),
-            factory_media: self.factory_media.clone(),
             target: SurfaceTarget::Visual(visual.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
@@ -572,7 +550,6 @@ impl Instance {
         let surface_handle = Foundation::HANDLE(surface_handle);
         Surface {
             factory: self.factory.clone(),
-            factory_media: self.factory_media.clone(),
             target: SurfaceTarget::SurfaceHandle(surface_handle),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
@@ -590,7 +567,6 @@ impl Instance {
                 .expect("COM pointer should not be NULL");
         Surface {
             factory: self.factory.clone(),
-            factory_media: self.factory_media.clone(),
             target: SurfaceTarget::SwapChainPanel(swap_chain_panel.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
@@ -633,7 +609,6 @@ enum SurfaceTarget {
 
 pub struct Surface {
     factory: DxgiFactory,
-    factory_media: Option<Dxgi::IDXGIFactoryMedia>,
     target: SurfaceTarget,
     supports_allow_tearing: bool,
     swap_chain: RwLock<Option<SwapChain>>,
@@ -1555,16 +1530,17 @@ impl crate::Surface for Surface {
                         profiling::scope!(
                             "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                         );
+                        // Only composition surface handles need the media interface.
+                        let media = self.factory.cast::<Dxgi::IDXGIFactoryMedia>().map_err(|_| {
+                            crate::SurfaceError::Other("IDXGIFactoryMedia not found")
+                        })?;
                         unsafe {
-                            self.factory_media
-                                .as_ref()
-                                .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?
-                                .CreateSwapChainForCompositionSurfaceHandle(
-                                    &device.present_queue,
-                                    Some(handle),
-                                    &desc,
-                                    None,
-                                )
+                            media.CreateSwapChainForCompositionSurfaceHandle(
+                                &device.present_queue,
+                                Some(handle),
+                                &desc,
+                                None,
+                            )
                         }
                     }
                     SurfaceTarget::WndHandle(hwnd) => {

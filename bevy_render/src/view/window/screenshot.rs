@@ -275,6 +275,7 @@ fn extract_screenshots(
             SystemState<(
                 Commands,
                 Query<Entity, With<PrimaryWindow>>,
+                Query<&bevy_window::Window>,
                 Query<(Entity, &Screenshot), Without<Capturing>>,
             )>,
         >,
@@ -285,7 +286,7 @@ fn extract_screenshots(
         *system_state = Some(SystemState::new(&mut main_world));
     }
     let system_state = system_state.as_mut().unwrap();
-    let (mut commands, primary_window, screenshots) =
+    let (mut commands, primary_window, windows, screenshots) =
         system_state.get_mut(&mut main_world).unwrap();
 
     targets.clear();
@@ -302,6 +303,14 @@ fn extract_screenshots(
             );
             continue;
         };
+        if let NormalizedRenderTarget::Window(window) = &render_target
+            && windows
+                .get(window.entity())
+                .is_ok_and(|w| w.physical_size().min_element() == 0)
+        {
+            // Leave the request pending until a drawable frame is available.
+            continue;
+        }
         if seen_targets.contains(&render_target) {
             warn!(
                 "Duplicate render target for screenshot, skipping entity {}: {:?}",

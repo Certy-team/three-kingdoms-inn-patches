@@ -28,9 +28,6 @@ impl crate::Instance for super::Instance {
 
         let (lib_dxgi, factory) = auxil::dxgi::factory::create_factory(desc.flags)?;
 
-        // Create IDXGIFactoryMedia
-        let factory_media = lib_dxgi.create_factory_media().ok();
-
         let mut supports_allow_tearing = false;
         if let Some(factory5) = factory.as_factory5() {
             let mut allow_tearing = Foundation::FALSE;
@@ -111,7 +108,6 @@ impl crate::Instance for super::Instance {
         Ok(Self {
             // The call to create_factory will only succeed if we get a factory4, so this is safe.
             factory,
-            factory_media,
             library: Arc::new(lib_main),
             device_factory: Arc::new(device_factory),
             dcomp_lib: Arc::new(DCompLib::new()),
@@ -149,7 +145,6 @@ impl crate::Instance for super::Instance {
 
                 Ok(super::Surface {
                     factory: self.factory.clone(),
-                    factory_media: self.factory_media.clone(),
                     target,
                     supports_allow_tearing: self.supports_allow_tearing,
                     swap_chain: RwLock::new(None),

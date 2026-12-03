@@ -112,6 +112,9 @@ pub fn render_system(
 
         if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
             for (window_entity, mut window) in &mut windows {
+                if !window.has_drawable_size() {
+                    continue;
+                }
                 let view_needs_present = views.iter().any(|(view_target, camera)| {
                     matches!(
                         camera.target,
